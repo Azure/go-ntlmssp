@@ -7,7 +7,7 @@ This directory contains end-to-end tests for the go-ntlmssp library that test ag
 ### Prerequisites
 
 - Windows machine with IIS capabilities
-- Go 1.20 or later
+- Go 1.26 or later
 - Administrator privileges (for IIS setup)
 
 ### Setup

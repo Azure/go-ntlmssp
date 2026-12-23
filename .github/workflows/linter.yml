@@ -18,4 +18,4 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Run golangci-lint
-        run: docker run --rm -v $(pwd):/app -w /app golangci/golangci-lint:v2.0 golangci-lint run -v
+        run: docker run --rm -v $(pwd):/app -w /app golangci/golangci-lint:v2.14 golangci-lint run -v
