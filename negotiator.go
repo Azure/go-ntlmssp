@@ -5,10 +5,12 @@ package ntlmssp
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 )
 
 // negotiatorBody wraps an io.ReadSeeker to allow waiting for its closure
@@ -17,82 +19,52 @@ type negotiatorBody struct {
 	body     io.ReadSeeker
 	closed   chan struct{}
 	startPos int64
+	seekMu   sync.Mutex // Close may interrupt Read, but must not overlap Seek.
 }
 
-// newNegotiatorBody creates a negotiatorBody from the provided io.Reader.
-// If the body is nil, it returns nil.
-// If the body is already an io.ReadSeeker, it uses it directly.
-// Otherwise, it reads the entire body into memory to allow rewinding.
-func newNegotiatorBody(body io.Reader) (*negotiatorBody, error) {
-	if body == nil {
-		return nil, nil
-	}
-	// Check if body is already seekable to avoid buffering large bodies
+// prepare saves the initial position, buffering only if the body can't seek.
+func (b *negotiatorBody) prepare(ctx context.Context, body io.Reader) error {
 	if seeker, ok := body.(io.ReadSeeker); ok {
-		// Remember the current position
-		startPos, err := seeker.Seek(0, io.SeekCurrent)
-		if err == nil {
-			// Seeking succeeded, use the seekable body directly
-			return &negotiatorBody{
-				body:     seeker,
-				closed:   make(chan struct{}, 1),
-				startPos: startPos,
-			}, nil
+		b.body = seeker
+		if pos, err := b.seek(ctx, 0, io.SeekCurrent); err == nil {
+			b.startPos = pos
+			return nil
 		}
-		// Seeking failed (e.g., pipes), fallback to buffering
 	}
-	// For non-seekable bodies, buffer in memory as required
+	if err := context.Cause(ctx); err != nil {
+		return err
+	}
 	data, err := io.ReadAll(body)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	return &negotiatorBody{
-		body:   bytes.NewReader(data),
-		closed: make(chan struct{}, 1),
-	}, nil
+	b.body = bytes.NewReader(data)
+	return nil
+}
+
+func (b *negotiatorBody) seek(ctx context.Context, offset int64, whence int) (int64, error) {
+	b.seekMu.Lock()
+	defer b.seekMu.Unlock()
+	if err := context.Cause(ctx); err != nil {
+		return 0, err
+	}
+	return b.body.Seek(offset, whence)
 }
 
 func (b *negotiatorBody) Read(p []byte) (n int, err error) {
-	if b == nil {
-		return 0, io.EOF
-	}
 	return b.body.Read(p)
 }
 
 // Close signals that the body is no longer needed for the current request.
 // It allows the negotiator to rewind the body for potential reuse.
-// The underlying body is not closed here; use close() for that.
+// RoundTrip owns the original request body.
 func (b *negotiatorBody) Close() error {
-	if b == nil {
-		return nil
-	}
 	select {
 	case b.closed <- struct{}{}:
 	default:
 		// Already signaled
 	}
 	return nil
-}
-
-// close closes the underlying body if it implements io.Closer.
-func (b *negotiatorBody) close() {
-	if b == nil {
-		return
-	}
-	if closer, ok := b.body.(io.Closer); ok {
-		_ = closer.Close()
-	}
-}
-
-// rewind rewinds the body to the start position for reuse.
-func (b *negotiatorBody) rewind() error {
-	if b == nil {
-		return nil
-	}
-	// Wait for the body to be closed before rewinding
-	<-b.closed
-	_, err := b.body.Seek(b.startPos, io.SeekStart)
-	return err
 }
 
 // GetDomain extracts the user domain from the username if present.
@@ -170,21 +142,34 @@ func (l Negotiator) RoundTrip(req *http.Request) (*http.Response, error) {
 		password: password,
 	}
 
-	req = req.Clone(req.Context()) // Clone the request to avoid modifying the original
+	ctx := req.Context()
+	req = req.Clone(ctx)
 
-	// We need to buffer or seek the request body to handle authentication challenges
-	// that require resending the body multiple times during the NTLM handshake.
-	body, err := newNegotiatorBody(req.Body)
-	if err != nil {
-		if req.Body != nil {
-			_ = req.Body.Close()
+	// Preserve nil and http.NoBody so net/http knows the request is empty.
+	if original := req.Body; original != nil && original != http.NoBody {
+		body := &negotiatorBody{closed: make(chan struct{}, 1)}
+		// Close the original even when buffering replaces it with a copy.
+		// Cancellation must also unblock a pending Read.
+		closeBody := sync.OnceFunc(func() {
+			body.seekMu.Lock()
+			defer body.seekMu.Unlock()
+			_ = original.Close()
+		})
+		defer closeBody()
+		stop := context.AfterFunc(ctx, closeBody)
+		defer stop()
+
+		err := body.prepare(ctx, original)
+		if cause := context.Cause(ctx); cause != nil {
+			return nil, cause
 		}
-		return nil, err
+		if err != nil {
+			return nil, err
+		}
+		req.Body = body
 	}
-	defer body.close()
 
 	// First try anonymous, in case the server still finds us authenticated from previous traffic
-	req.Body = body
 	req.Header.Del("Authorization")
 	resp, err := rt.RoundTrip(req)
 	if err != nil {
@@ -205,17 +190,18 @@ func (l Negotiator) RoundTrip(req *http.Request) (*http.Response, error) {
 		// Basic auth requested instead of NTLM/Negotiate.
 		//
 		// Rewind the body, we will resend it.
-		if body.rewind() != nil {
-			return originalResp, nil
+		if rewindBody(req) != nil {
+			return unauthorized(ctx, originalResp)
 		}
+		req = req.Clone(ctx)
 		req.SetBasicAuth(id.username, id.password)
 		resp, err := rt.RoundTrip(req)
 		if err != nil {
-			return originalResp, nil
+			return unauthorized(ctx, originalResp)
 		}
+		// The Basic retry supersedes the first challenge, even on another 401.
+		drainResponse(originalResp)
 		if resp.StatusCode != http.StatusUnauthorized {
-			// Basic auth succeeded, return the new response
-			drainResponse(originalResp)
 			return resp, nil
 		}
 		resauth = newAuthHeader(resp.Header)
@@ -223,9 +209,10 @@ func (l Negotiator) RoundTrip(req *http.Request) (*http.Response, error) {
 			// No NTLM/Negotiate requested, return the response as is
 			return resp, nil
 		}
-		// Server upgraded from Basic to NTLM/Negotiate (rare but possible)
+		// Drain the upgrade response for reuse, but don't close the same
+		// body again when returning or discarding this fallback.
 		drainResponse(resp)
-		// After Basic-to-NTLM upgrade, update originalResp to the NTLM-triggering response
+		resp.Body = http.NoBody
 		originalResp = resp
 	} else if !resauth.isNTLM() {
 		// No NTLM/Negotiate requested, return the response as is
@@ -237,7 +224,7 @@ func (l Negotiator) RoundTrip(req *http.Request) (*http.Response, error) {
 	// First step: send negotiate message
 	resp, negotiate := clientHandshake(rt, req, resauth.schema, l.WorkstationDomain, l.WorkstationName)
 	if resp == nil {
-		return originalResp, nil
+		return unauthorized(ctx, originalResp)
 	}
 	if resp.StatusCode != http.StatusUnauthorized {
 		// We are expecting a 401 with challenge, but the server responded differently,
@@ -253,7 +240,7 @@ func (l Negotiator) RoundTrip(req *http.Request) (*http.Response, error) {
 	// Second step: process challenge and resend the original body with the authenticate message
 	resp = completeHandshake(rt, resauth, req, id, negotiate, l.WorkstationName)
 	if resp == nil {
-		return originalResp, nil
+		return unauthorized(ctx, originalResp)
 	}
 	// We could return the original response in case of 401 again, but at this point
 	// it's better to return the latest response from the server, as it might be the case
@@ -273,14 +260,30 @@ func drainResponse(res *http.Response) {
 	_ = res.Body.Close()
 }
 
+func unauthorized(ctx context.Context, resp *http.Response) (*http.Response, error) {
+	if err := context.Cause(ctx); err != nil {
+		_ = resp.Body.Close()
+		return nil, err
+	}
+	return resp, nil
+}
+
 func rewindBody(req *http.Request) error {
-	if req.Body == nil {
-		return nil
+	ctx := req.Context()
+	b, ok := req.Body.(*negotiatorBody)
+	if !ok {
+		return context.Cause(ctx)
 	}
-	if nb, ok := req.Body.(*negotiatorBody); ok {
-		return nb.rewind()
+	// The transport may close the body asynchronously after RoundTrip returns.
+	select {
+	case <-b.closed:
+		if _, err := b.seek(ctx, b.startPos, io.SeekStart); err != nil {
+			return err
+		}
+		return context.Cause(ctx)
+	case <-ctx.Done():
+		return context.Cause(ctx)
 	}
-	return nil
 }
 
 // clientHandshake sends the NEGOTIATE message and returns the server's response
@@ -296,6 +299,7 @@ func clientHandshake(rt http.RoundTripper, req *http.Request, schema string, dom
 	if err != nil {
 		return nil, nil
 	}
+	req = req.Clone(req.Context())
 	req.Header.Set("Authorization", schema+" "+base64.StdEncoding.EncodeToString(auth))
 	res, err := rt.RoundTrip(req)
 	if err != nil {
@@ -324,6 +328,7 @@ func completeHandshake(rt http.RoundTripper, resauth authheader, req *http.Reque
 	if err != nil {
 		return nil
 	}
+	req = req.Clone(req.Context())
 	req.Header.Set("Authorization", resauth.schema+" "+base64.StdEncoding.EncodeToString(auth))
 	resp, err := rt.RoundTrip(req)
 	if err != nil {
