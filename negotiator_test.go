@@ -228,23 +228,41 @@ func TestNegotiatorWithNonSeekableBody(t *testing.T) {
 	}
 }
 
-// Simulate a transport that returns a challenge before closing the request body.
-type delayedCloseTransport chan io.ReadCloser
+type testRoundTripFunc func(*http.Request) (*http.Response, error)
 
-func (rt delayedCloseTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	rt <- req.Body
+func (f testRoundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func challengeResponse(auth string, body io.ReadCloser) *http.Response {
 	return &http.Response{
 		StatusCode: http.StatusUnauthorized,
-		Header:     http.Header{"Www-Authenticate": {"NTLM"}},
-		Body:       http.NoBody,
-	}, nil
+		Header:     http.Header{"Www-Authenticate": {auth}},
+		Body:       body,
+	}
+}
+
+type rewindContext struct {
+	context.Context
+	afterChallenge atomic.Bool
+	waiting        chan struct{}
+}
+
+func (c *rewindContext) Done() <-chan struct{} {
+	// Ignore calls from context.AfterFunc during request setup. The first
+	// Done call after the challenge is from rewindBody's select.
+	if c.afterChallenge.CompareAndSwap(true, false) {
+		close(c.waiting)
+	}
+	return c.Context.Done()
 }
 
 func TestNegotiatorCancelRequestBody(t *testing.T) {
 	for _, stage := range []string{"buffering", "rewinding"} {
 		t.Run(stage, func(t *testing.T) {
-			ctx, cancel := context.WithCancel(t.Context())
+			parent, cancel := context.WithCancel(t.Context())
 			defer cancel()
+			ctx := &rewindContext{Context: parent, waiting: make(chan struct{})}
 			r, w := io.Pipe()
 			defer w.CloseWithError(io.ErrClosedPipe)
 			source := &countingBody{ReadCloser: r}
@@ -253,7 +271,12 @@ func TestNegotiatorCancelRequestBody(t *testing.T) {
 				t.Fatal(err)
 			}
 			req.SetBasicAuth("testuser", "testpass")
-			rt := make(delayedCloseTransport, 1)
+			var pending io.ReadCloser
+			rt := testRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+				pending = req.Body
+				ctx.afterChallenge.Store(true)
+				return challengeResponse("NTLM", http.NoBody), nil
+			})
 			done := make(chan error, 1)
 			go func() {
 				resp, err := (Negotiator{RoundTripper: rt}).RoundTrip(req)
@@ -269,8 +292,12 @@ func TestNegotiatorCancelRequestBody(t *testing.T) {
 			}
 			if stage == "rewinding" {
 				w.Close()
-				body := <-rt
-				defer body.Close()
+				select {
+				case <-ctx.waiting:
+					defer pending.Close()
+				case <-time.After(2 * time.Second):
+					t.Fatal("rewind did not wait for the request body")
+				}
 			}
 			cancel()
 			select {
@@ -283,6 +310,60 @@ func TestNegotiatorCancelRequestBody(t *testing.T) {
 			}
 			if got := source.closes.Load(); got != 1 {
 				t.Errorf("original body closed %d times, want 1", got)
+			}
+		})
+	}
+}
+
+type cancelOnSeekBody struct {
+	*strings.Reader
+	whence  int
+	cancel  context.CancelFunc
+	seeking atomic.Bool
+	overlap bool
+}
+
+func (b *cancelOnSeekBody) Seek(offset int64, whence int) (int64, error) {
+	if whence == b.whence {
+		b.seeking.Store(true)
+		defer b.seeking.Store(false)
+		b.cancel()
+	}
+	return b.Reader.Seek(offset, whence)
+}
+
+func (b *cancelOnSeekBody) Close() error {
+	b.overlap = b.seeking.Load()
+	return nil
+}
+
+func TestNegotiatorCancelDuringSeek(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		whence int
+	}{{"probe", io.SeekCurrent}, {"rewind", io.SeekStart}} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			body := &cancelOnSeekBody{Reader: strings.NewReader("data"), whence: tc.whence, cancel: cancel}
+			req, err := http.NewRequestWithContext(ctx, "POST", "http://example.invalid", body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.SetBasicAuth("testuser", "testpass")
+			rt := testRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+				r.Body.Close()
+				if ctx.Err() != nil {
+					t.Fatal("sent a request after cancellation during Seek")
+				}
+				return challengeResponse("NTLM", http.NoBody), nil
+			})
+			resp, err := (Negotiator{RoundTripper: rt}).RoundTrip(req)
+			if resp != nil {
+				resp.Body.Close()
+			}
+			if !errors.Is(err, context.Canceled) || body.overlap {
+				t.Fatalf("got %v, Close overlapped Seek: %t", err, body.overlap)
 			}
 		})
 	}
@@ -803,6 +884,53 @@ func TestNegotiatorWithEmptyBodyAndNTLMChallenge(t *testing.T) {
 	// because the server accepts the NTLM negotiate message without requiring a challenge response.
 	if callCount != 2 {
 		t.Errorf("Note: %d round trips occurred (expected 2: anonymous + Basic)", callCount)
+	}
+}
+
+func TestNegotiatorRetryOwnership(t *testing.T) {
+	token, err := createTestChallenge()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, "POST", "http://example.invalid", http.NoBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.SetBasicAuth("testuser", "testpass")
+	challenges := []string{"Basic", "NTLM", "NTLM " + token}
+	var bodies []*countingBody
+	var previous *http.Request
+	var auth string
+	rt := testRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.Body != http.NoBody {
+			t.Fatal("http.NoBody was replaced")
+		}
+		if previous != nil && previous.Header.Get("Authorization") != auth {
+			t.Error("retry changed the previous request's Authorization header")
+		}
+		previous, auth = r, r.Header.Get("Authorization")
+		if len(bodies) == len(challenges) {
+			cancel()
+			return nil, ctx.Err()
+		}
+		challenge := challenges[len(bodies)]
+		body := &countingBody{ReadCloser: io.NopCloser(strings.NewReader("challenge"))}
+		bodies = append(bodies, body)
+		return challengeResponse(challenge, body), nil
+	})
+	resp, err := (Negotiator{RoundTripper: rt, AllowBasicAuth: true}).RoundTrip(req)
+	if resp != nil {
+		resp.Body.Close()
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("got %v, want cancellation on the authenticate request", err)
+	}
+	for i, body := range bodies {
+		if got := body.closes.Load(); got != 1 {
+			t.Errorf("challenge %d closed %d times, want 1", i, got)
+		}
 	}
 }
 
