@@ -5,8 +5,10 @@ package ntlmssp
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/binary"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -170,6 +172,16 @@ func TestNegotiatorWithPartialSeekableBody(t *testing.T) {
 	}
 }
 
+type countingBody struct {
+	io.ReadCloser
+	closes atomic.Int32
+}
+
+func (b *countingBody) Close() error {
+	b.closes.Add(1)
+	return b.ReadCloser.Close()
+}
+
 // TestNegotiatorWithNonSeekableBody tests that non-seekable bodies still work (backward compatibility)
 func TestNegotiatorWithNonSeekableBody(t *testing.T) {
 	testData := []byte("test data")
@@ -181,8 +193,8 @@ func TestNegotiatorWithNonSeekableBody(t *testing.T) {
 	}))
 	defer server.Close()
 
-	// Use a regular bytes.Buffer which is not seekable
-	req, err := http.NewRequest("POST", server.URL, io.NopCloser(bytes.NewReader(testData)))
+	source := &countingBody{ReadCloser: io.NopCloser(bytes.NewReader(testData))}
+	req, err := http.NewRequest("POST", server.URL, source)
 	if err != nil {
 		t.Fatalf("Failed to create request: %v", err)
 	}
@@ -210,6 +222,69 @@ func TestNegotiatorWithNonSeekableBody(t *testing.T) {
 
 	if string(body) != "ok" {
 		t.Errorf("Expected 'ok', got '%s'", string(body))
+	}
+	if got := source.closes.Load(); got != 1 {
+		t.Errorf("original body closed %d times, want 1", got)
+	}
+}
+
+// Simulate a transport that returns a challenge before closing the request body.
+type delayedCloseTransport chan io.ReadCloser
+
+func (rt delayedCloseTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	rt <- req.Body
+	return &http.Response{
+		StatusCode: http.StatusUnauthorized,
+		Header:     http.Header{"Www-Authenticate": {"NTLM"}},
+		Body:       http.NoBody,
+	}, nil
+}
+
+func TestNegotiatorCancelRequestBody(t *testing.T) {
+	for _, stage := range []string{"buffering", "rewinding"} {
+		t.Run(stage, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			r, w := io.Pipe()
+			defer w.CloseWithError(io.ErrClosedPipe)
+			source := &countingBody{ReadCloser: r}
+			req, err := http.NewRequestWithContext(ctx, "POST", "http://example.invalid", source)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.SetBasicAuth("testuser", "testpass")
+			rt := make(delayedCloseTransport, 1)
+			done := make(chan error, 1)
+			go func() {
+				resp, err := (Negotiator{RoundTripper: rt}).RoundTrip(req)
+				if resp != nil {
+					resp.Body.Close()
+				}
+				done <- err
+			}()
+
+			// Write only returns once the negotiator has started reading.
+			if _, err := w.Write([]byte("data")); err != nil {
+				t.Fatal(err)
+			}
+			if stage == "rewinding" {
+				w.Close()
+				body := <-rt
+				defer body.Close()
+			}
+			cancel()
+			select {
+			case err := <-done:
+				if !errors.Is(err, context.Canceled) {
+					t.Errorf("got %v, want context.Canceled", err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatalf("cancellation did not interrupt %s", stage)
+			}
+			if got := source.closes.Load(); got != 1 {
+				t.Errorf("original body closed %d times, want 1", got)
+			}
+		})
 	}
 }
 
@@ -620,6 +695,35 @@ func TestNegotiatorWithEmptyBody(t *testing.T) {
 	}
 }
 
+func TestNegotiatorEmptyPost(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.ContentLength != 0 || len(r.TransferEncoding) != 0 {
+			t.Errorf("empty POST: ContentLength=%d, TransferEncoding=%v", r.ContentLength, r.TransferEncoding)
+		}
+		if r.Header.Get("Authorization") == "" {
+			w.Header().Set("Www-Authenticate", "Basic")
+			w.WriteHeader(http.StatusUnauthorized)
+		}
+	}))
+	defer server.Close()
+	client := &http.Client{Transport: Negotiator{AllowBasicAuth: true}}
+	for _, body := range []io.Reader{nil, http.NoBody} {
+		req, err := http.NewRequest("POST", server.URL, body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.SetBasicAuth("testuser", "testpass")
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Errorf("got %s, want 200 OK", resp.Status)
+		}
+	}
+}
+
 // TestNegotiatorWithEmptyBodyAndNTLMChallenge tests that requests with nil body
 // work correctly through the full NTLM negotiation
 func TestNegotiatorWithEmptyBodyAndNTLMChallenge(t *testing.T) {
@@ -921,7 +1025,7 @@ func (f *failingReadSeeker) Close() error {
 	return nil
 }
 
-// TestNegotiatorRewindFailureWithBasicAuth tests that when body.rewind() fails
+// TestNegotiatorRewindFailureWithBasicAuth tests that when rewinding fails
 // during Basic auth flow, the response is returned to the client instead of an error
 func TestNegotiatorRewindFailureWithBasicAuth(t *testing.T) {
 	testData := []byte("test request body")
@@ -993,7 +1097,7 @@ func TestNegotiatorRewindFailureWithBasicAuth(t *testing.T) {
 	}
 }
 
-// TestNegotiatorRewindFailureWithNTLM tests that when body.rewind() fails
+// TestNegotiatorRewindFailureWithNTLM tests that when rewinding fails
 // during NTLM negotiation, the response is returned to the client instead of an error
 func TestNegotiatorRewindFailureWithNTLM(t *testing.T) {
 	testData := []byte("test request body")
