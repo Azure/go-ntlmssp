@@ -31,15 +31,26 @@ func (b *negotiatorBody) prepare(ctx context.Context, body io.Reader) error {
 			return nil
 		}
 	}
-	if err := context.Cause(ctx); err != nil {
-		return err
-	}
-	data, err := io.ReadAll(body)
+	// Closing the body can interrupt a blocked Read, but doesn't
+	// necessarily prevent subsequent reads (for example, io.NopCloser).
+	data, err := io.ReadAll(contextReader{ctx, body})
 	if err != nil {
 		return err
 	}
 	b.body = bytes.NewReader(data)
 	return nil
+}
+
+type contextReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (r contextReader) Read(p []byte) (int, error) {
+	if err := context.Cause(r.ctx); err != nil {
+		return 0, err
+	}
+	return r.r.Read(p)
 }
 
 func (b *negotiatorBody) seek(ctx context.Context, offset int64, whence int) (int64, error) {
@@ -199,20 +210,28 @@ func (l Negotiator) RoundTrip(req *http.Request) (*http.Response, error) {
 		if err != nil {
 			return unauthorized(ctx, originalResp)
 		}
-		// The Basic retry supersedes the first challenge, even on another 401.
-		drainResponse(originalResp)
 		if resp.StatusCode != http.StatusUnauthorized {
+			drainResponse(originalResp)
 			return resp, nil
+		}
+		// Don't wait for EOF on a superseded challenge before handling the new one.
+		if originalResp.Body != nil {
+			_ = originalResp.Body.Close()
 		}
 		resauth = newAuthHeader(resp.Header)
 		if !resauth.isNTLM() {
 			// No NTLM/Negotiate requested, return the response as is
 			return resp, nil
 		}
-		// Drain the upgrade response for reuse, but don't close the same
-		// body again when returning or discarding this fallback.
+		// The fallback no longer has a payload after draining the upgrade.
 		drainResponse(resp)
 		resp.Body = http.NoBody
+		resp.ContentLength = 0
+		resp.TransferEncoding = nil
+		resp.Trailer = nil
+		resp.Header.Del("Content-Length")
+		resp.Header.Del("Transfer-Encoding")
+		resp.Header.Del("Trailer")
 		originalResp = resp
 	} else if !resauth.isNTLM() {
 		// No NTLM/Negotiate requested, return the response as is
@@ -255,6 +274,9 @@ type identity struct {
 }
 
 func drainResponse(res *http.Response) {
+	if res.Body == nil {
+		return
+	}
 	// Drain body and close it to allow reusing the connection
 	_, _ = io.Copy(io.Discard, res.Body)
 	_ = res.Body.Close()
@@ -262,7 +284,9 @@ func drainResponse(res *http.Response) {
 
 func unauthorized(ctx context.Context, resp *http.Response) (*http.Response, error) {
 	if err := context.Cause(ctx); err != nil {
-		_ = resp.Body.Close()
+		if resp.Body != nil {
+			_ = resp.Body.Close()
+		}
 		return nil, err
 	}
 	return resp, nil

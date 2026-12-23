@@ -234,6 +234,10 @@ func (f testRoundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) 
 	return f(req)
 }
 
+type testReadFunc func([]byte) (int, error)
+
+func (f testReadFunc) Read(p []byte) (int, error) { return f(p) }
+
 func challengeResponse(auth string, body io.ReadCloser) *http.Response {
 	return &http.Response{
 		StatusCode: http.StatusUnauthorized,
@@ -257,6 +261,24 @@ func (c *rewindContext) Done() <-chan struct{} {
 	return c.Context.Done()
 }
 
+func TestNegotiatorCancelBetweenReads(t *testing.T) {
+	ctx, cancel := context.WithCancelCause(t.Context())
+	defer cancel(nil)
+	cause := errors.New("stop buffering")
+	source := testReadFunc(func(p []byte) (int, error) {
+		if ctx.Err() != nil {
+			t.Error("read again after cancellation")
+			return 0, io.EOF
+		}
+		cancel(cause)
+		return copy(p, "data"), nil
+	})
+	var body negotiatorBody
+	if err := body.prepare(ctx, io.NopCloser(source)); !errors.Is(err, cause) {
+		t.Fatalf("got %v, want %v", err, cause)
+	}
+}
+
 func TestNegotiatorCancelRequestBody(t *testing.T) {
 	for _, stage := range []string{"buffering", "rewinding"} {
 		t.Run(stage, func(t *testing.T) {
@@ -275,20 +297,30 @@ func TestNegotiatorCancelRequestBody(t *testing.T) {
 			rt := testRoundTripFunc(func(req *http.Request) (*http.Response, error) {
 				pending = req.Body
 				ctx.afterChallenge.Store(true)
-				return challengeResponse("NTLM", http.NoBody), nil
+				return challengeResponse("NTLM", nil), nil
 			})
 			done := make(chan error, 1)
 			go func() {
 				resp, err := (Negotiator{RoundTripper: rt}).RoundTrip(req)
-				if resp != nil {
+				if resp != nil && resp.Body != nil {
 					resp.Body.Close()
 				}
 				done <- err
 			}()
 
 			// Write only returns once the negotiator has started reading.
-			if _, err := w.Write([]byte("data")); err != nil {
-				t.Fatal(err)
+			written := make(chan error, 1)
+			go func() {
+				_, err := w.Write([]byte("data"))
+				written <- err
+			}()
+			select {
+			case err := <-written:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatalf("request body read did not start during %s", stage)
 			}
 			if stage == "rewinding" {
 				w.Close()
@@ -931,6 +963,75 @@ func TestNegotiatorRetryOwnership(t *testing.T) {
 		if got := body.closes.Load(); got != 1 {
 			t.Errorf("challenge %d closed %d times, want 1", i, got)
 		}
+	}
+}
+
+func TestNegotiatorBasicRetryChallenge(t *testing.T) {
+	for _, tc := range []struct {
+		name, auth string
+		chunked    bool
+	}{
+		{"Basic rejected", "Basic", false},
+		{"NTLM fallback", "NTLM", false},
+		{"chunked NTLM fallback", "NTLM", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			first := &countingBody{ReadCloser: io.NopCloser(testReadFunc(func([]byte) (int, error) {
+				t.Error("read the superseded Basic challenge")
+				return 0, io.EOF
+			}))}
+			rt := testRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+				if req.Header.Get("Authorization") == "" {
+					return challengeResponse("Basic", first), nil
+				}
+				if _, _, ok := req.BasicAuth(); !ok {
+					return nil, errors.New("negotiation failed")
+				}
+				retry := challengeResponse(tc.auth, io.NopCloser(strings.NewReader("retry")))
+				if tc.chunked {
+					retry.ContentLength = -1
+					retry.TransferEncoding = []string{"chunked"}
+					retry.Header.Set("Transfer-Encoding", "chunked")
+					retry.Header.Set("Trailer", "X-Result")
+					retry.Trailer = http.Header{"X-Result": {"test"}}
+				} else {
+					retry.ContentLength = 5
+					retry.Header.Set("Content-Length", "5")
+				}
+				return retry, nil
+			})
+			req, err := http.NewRequest("GET", "http://example.invalid", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.SetBasicAuth("testuser", "testpass")
+			resp, err := (Negotiator{RoundTripper: rt, AllowBasicAuth: true}).RoundTrip(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			if first.closes.Load() != 1 || resp.StatusCode != http.StatusUnauthorized || resp.Header.Get("Www-Authenticate") != tc.auth {
+				t.Fatal("expected the first challenge to be closed and the second returned")
+			}
+			data, err := io.ReadAll(resp.Body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.auth == "Basic" {
+				if string(data) != "retry" || resp.ContentLength != 5 {
+					t.Error("lost the Basic retry's response body")
+				}
+				return
+			}
+			if len(data) != 0 || resp.ContentLength != 0 || len(resp.TransferEncoding) != 0 || len(resp.Trailer) != 0 {
+				t.Error("drained NTLM fallback still advertises a body")
+			}
+			for _, name := range []string{"Content-Length", "Transfer-Encoding", "Trailer"} {
+				if resp.Header.Get(name) != "" {
+					t.Errorf("drained NTLM fallback retained %s", name)
+				}
+			}
+		})
 	}
 }
 
