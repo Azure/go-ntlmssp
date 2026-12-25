@@ -10,8 +10,10 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -238,11 +240,48 @@ type testReadFunc func([]byte) (int, error)
 
 func (f testReadFunc) Read(p []byte) (int, error) { return f(p) }
 
+func challengeRequest(t *testing.T) *http.Request {
+	t.Helper()
+	req, err := http.NewRequestWithContext(t.Context(), "GET", "http://example.invalid", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.SetBasicAuth("testuser", "testpass")
+	return req
+}
+
 func challengeResponse(auth string, body io.ReadCloser) *http.Response {
 	return &http.Response{
 		StatusCode: http.StatusUnauthorized,
 		Header:     http.Header{"Www-Authenticate": {auth}},
 		Body:       body,
+	}
+}
+
+func TestNegotiatorCloseIdleConnections(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Connection", r.RemoteAddr)
+	}))
+	defer server.Close()
+	for _, rt := range []http.RoundTripper{nil, &http.Transport{}} {
+		client := &http.Client{Transport: Negotiator{RoundTripper: rt}}
+		get := func() string {
+			t.Helper()
+			resp, err := client.Get(server.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			return resp.Header.Get("X-Connection")
+		}
+		first := get()
+		if get() != first {
+			t.Fatal("expected an idle connection to be reused")
+		}
+		client.CloseIdleConnections()
+		if get() == first {
+			t.Errorf("%T: reused an idle connection after closing it", rt)
+		}
 	}
 }
 
@@ -966,6 +1005,113 @@ func TestNegotiatorRetryOwnership(t *testing.T) {
 	}
 }
 
+func TestNegotiatorRetryTimeout(t *testing.T) {
+	token, err := createTestChallenge()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name       string
+		challenges []string
+	}{
+		{"Basic", []string{"Basic"}},
+		{"negotiate", []string{"NTLM"}},
+		{"authenticate", []string{"NTLM", "NTLM " + token}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			challenges := tc.challenges
+			rt := testRoundTripFunc(func(*http.Request) (*http.Response, error) {
+				if len(challenges) == 0 {
+					return nil, os.ErrDeadlineExceeded
+				}
+				auth := challenges[0]
+				challenges = challenges[1:]
+				return challengeResponse(auth, http.NoBody), nil
+			})
+			client := &http.Client{Transport: Negotiator{RoundTripper: rt, AllowBasicAuth: true}}
+			resp, err := client.Do(challengeRequest(t))
+			if resp != nil {
+				resp.Body.Close()
+			}
+			var timeout net.Error
+			if !errors.Is(err, os.ErrDeadlineExceeded) || !errors.As(err, &timeout) || !timeout.Timeout() {
+				t.Fatalf("expected a transport timeout, got %v", err)
+			}
+		})
+	}
+}
+
+func TestNegotiatorChallengeReadFailure(t *testing.T) {
+	token, err := createTestChallenge()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, stage := range []string{"initial", "intermediate"} {
+		t.Run(stage, func(t *testing.T) {
+			body := &countingBody{ReadCloser: io.NopCloser(testReadFunc(func([]byte) (int, error) {
+				return 0, io.ErrUnexpectedEOF
+			}))}
+			rt := testRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if r.Header.Get("Authorization") == "" {
+					if stage == "initial" {
+						return challengeResponse("Basic", body), nil
+					}
+					return challengeResponse("NTLM", http.NoBody), nil
+				}
+				if stage == "initial" || body.closes.Load() != 0 {
+					t.Fatal("sent another request after a truncated challenge")
+				}
+				return challengeResponse("NTLM "+token, body), nil
+			})
+			resp, err := (Negotiator{RoundTripper: rt, AllowBasicAuth: true}).RoundTrip(challengeRequest(t))
+			if resp != nil {
+				resp.Body.Close()
+			}
+			if !errors.Is(err, io.ErrUnexpectedEOF) || body.closes.Load() != 1 {
+				t.Fatalf("got %v, body closed %d times", err, body.closes.Load())
+			}
+		})
+	}
+}
+
+func TestNegotiatorChallengeReplay(t *testing.T) {
+	const limit = 1 << 20
+	for _, tc := range []struct {
+		name, tail string
+		wantRetry  bool
+	}{
+		{"at limit", "", true},
+		{"over limit", "extra", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := strings.Repeat("x", limit) + tc.tail
+			body := &countingBody{ReadCloser: io.NopCloser(strings.NewReader(data))}
+			var retried bool
+			rt := testRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if r.Header.Get("Authorization") != "" {
+					retried = true
+					return nil, errors.New("retry failed")
+				}
+				resp := challengeResponse("NTLM", body)
+				resp.ContentLength = -1
+				return resp, nil
+			})
+			resp, err := (Negotiator{RoundTripper: rt}).RoundTrip(challengeRequest(t))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !tc.wantRetry && body.closes.Load() != 0 {
+				t.Error("closed the unread tail of the oversized challenge")
+			}
+			got, err := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if err != nil || resp.StatusCode != http.StatusUnauthorized || string(got) != data || retried != tc.wantRetry || body.closes.Load() != 1 {
+				t.Fatalf("status=%d, read %d bytes, error=%v, retried=%t, closes=%d", resp.StatusCode, len(got), err, retried, body.closes.Load())
+			}
+		})
+	}
+}
+
 func TestNegotiatorBasicRetryChallenge(t *testing.T) {
 	for _, tc := range []struct {
 		name, auth string
@@ -976,14 +1122,18 @@ func TestNegotiatorBasicRetryChallenge(t *testing.T) {
 		{"chunked NTLM fallback", "NTLM", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			var retried bool
 			first := &countingBody{ReadCloser: io.NopCloser(testReadFunc(func([]byte) (int, error) {
-				t.Error("read the superseded Basic challenge")
+				if retried {
+					t.Error("read the superseded Basic challenge")
+				}
 				return 0, io.EOF
 			}))}
 			rt := testRoundTripFunc(func(req *http.Request) (*http.Response, error) {
 				if req.Header.Get("Authorization") == "" {
 					return challengeResponse("Basic", first), nil
 				}
+				retried = true
 				if _, _, ok := req.BasicAuth(); !ok {
 					return nil, errors.New("negotiation failed")
 				}
@@ -1000,12 +1150,7 @@ func TestNegotiatorBasicRetryChallenge(t *testing.T) {
 				}
 				return retry, nil
 			})
-			req, err := http.NewRequest("GET", "http://example.invalid", nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			req.SetBasicAuth("testuser", "testpass")
-			resp, err := (Negotiator{RoundTripper: rt, AllowBasicAuth: true}).RoundTrip(req)
+			resp, err := (Negotiator{RoundTripper: rt, AllowBasicAuth: true}).RoundTrip(challengeRequest(t))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1017,19 +1162,15 @@ func TestNegotiatorBasicRetryChallenge(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if tc.auth == "Basic" {
-				if string(data) != "retry" || resp.ContentLength != 5 {
-					t.Error("lost the Basic retry's response body")
-				}
-				return
+			if string(data) != "retry" {
+				t.Errorf("lost the retry's response body: %q", data)
 			}
-			if len(data) != 0 || resp.ContentLength != 0 || len(resp.TransferEncoding) != 0 || len(resp.Trailer) != 0 {
-				t.Error("drained NTLM fallback still advertises a body")
-			}
-			for _, name := range []string{"Content-Length", "Transfer-Encoding", "Trailer"} {
-				if resp.Header.Get(name) != "" {
-					t.Errorf("drained NTLM fallback retained %s", name)
+			if tc.chunked {
+				if resp.ContentLength != -1 || len(resp.TransferEncoding) != 1 || resp.TransferEncoding[0] != "chunked" || resp.Trailer.Get("X-Result") != "test" {
+					t.Error("lost the retry's chunked framing or trailer")
 				}
+			} else if resp.ContentLength != 5 || resp.Header.Get("Content-Length") != "5" {
+				t.Error("incorrect content length for the retry's response")
 			}
 		})
 	}
@@ -1576,12 +1717,13 @@ func TestNegotiatorResponseDraining(t *testing.T) {
 	}
 	req.SetBasicAuth("testuser", "testpass")
 
-	// Create client with NTLM negotiator
+	// The retry cannot start until the first response releases the only slot.
 	client := &http.Client{
 		Transport: Negotiator{
-			RoundTripper:   http.DefaultTransport,
+			RoundTripper:   &http.Transport{MaxConnsPerHost: 1},
 			AllowBasicAuth: true,
 		},
+		Timeout: 2 * time.Second,
 	}
 
 	// Make the request - should go through multiple round trips

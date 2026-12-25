@@ -7,7 +7,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"errors"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 	"sync"
@@ -134,14 +136,26 @@ type Negotiator struct {
 	WorkstationName string
 }
 
-// RoundTrip sends the request to the server, handling any authentication
-// re-sends as needed.
-func (l Negotiator) RoundTrip(req *http.Request) (*http.Response, error) {
-	// Use default round tripper if not provided
-	rt := l.RoundTripper
-	if rt == nil {
-		rt = http.DefaultTransport
+func (l Negotiator) transport() http.RoundTripper {
+	if l.RoundTripper != nil {
+		return l.RoundTripper
 	}
+	return http.DefaultTransport
+}
+
+// CloseIdleConnections forwards the call to the underlying transport if it
+// supports it. For a zero-value Negotiator this affects [http.DefaultTransport].
+func (l Negotiator) CloseIdleConnections() {
+	if rt, ok := l.transport().(interface{ CloseIdleConnections() }); ok {
+		rt.CloseIdleConnections()
+	}
+}
+
+// RoundTrip sends the request to the server, handling any authentication
+// re-sends as needed. If the 401 that would need to be replayed exceeds
+// 1 MiB, RoundTrip returns it with its body intact instead of retrying.
+func (l Negotiator) RoundTrip(req *http.Request) (*http.Response, error) {
+	rt := l.transport()
 
 	// If it is not basic auth, just round trip the request as usual
 	username, password, ok := req.BasicAuth()
@@ -191,80 +205,73 @@ func (l Negotiator) RoundTrip(req *http.Request) (*http.Response, error) {
 		return resp, nil
 	}
 
-	// Note that from here on, the response returned in case of error or unsuccessful
-	// negotiation is the one we just got from the server. This is to allow the caller
-	// to do its own handling in case we can't do it in this roundtrip.
 	originalResp := resp
-
 	resauth := newAuthHeader(resp.Header)
 	if l.AllowBasicAuth && resauth.isBasic() {
-		// Basic auth requested instead of NTLM/Negotiate.
-		//
-		// Rewind the body, we will resend it.
+		if ok, err := saveChallenge(ctx, resp); err != nil {
+			return nil, err
+		} else if !ok {
+			return resp, nil
+		}
 		if rewindBody(req) != nil {
 			return unauthorized(ctx, originalResp)
 		}
 		req = req.Clone(ctx)
 		req.SetBasicAuth(id.username, id.password)
-		resp, err := rt.RoundTrip(req)
+		resp, err = rt.RoundTrip(req)
 		if err != nil {
-			return unauthorized(ctx, originalResp)
+			return retryFailure(ctx, originalResp, err)
 		}
 		if resp.StatusCode != http.StatusUnauthorized {
-			drainResponse(originalResp)
 			return resp, nil
 		}
-		// Don't wait for EOF on a superseded challenge before handling the new one.
-		if originalResp.Body != nil {
-			_ = originalResp.Body.Close()
-		}
-		resauth = newAuthHeader(resp.Header)
-		if !resauth.isNTLM() {
-			// No NTLM/Negotiate requested, return the response as is
-			return resp, nil
-		}
-		// The fallback no longer has a payload after draining the upgrade.
-		drainResponse(resp)
-		resp.Body = http.NoBody
-		resp.ContentLength = 0
-		resp.TransferEncoding = nil
-		resp.Trailer = nil
-		resp.Header.Del("Content-Length")
-		resp.Header.Del("Transfer-Encoding")
-		resp.Header.Del("Trailer")
+		// The server may have upgraded from Basic to NTLM/Negotiate.
 		originalResp = resp
-	} else if !resauth.isNTLM() {
-		// No NTLM/Negotiate requested, return the response as is
+		resauth = newAuthHeader(resp.Header)
+	}
+	if !resauth.isNTLM() {
+		return resp, nil
+	}
+
+	if ok, err := saveChallenge(ctx, originalResp); err != nil {
+		return nil, err
+	} else if !ok {
 		return originalResp, nil
 	}
 
-	// Server requested Negotiate/NTLM, start handshake
-
 	// First step: send negotiate message
-	resp, negotiate := clientHandshake(rt, req, resauth.schema, l.WorkstationDomain, l.WorkstationName)
-	if resp == nil {
+	req = req.Clone(ctx)
+	negotiate, err := prepareNegotiate(req, resauth.schema, l.WorkstationDomain, l.WorkstationName)
+	if err != nil || rewindBody(req) != nil {
 		return unauthorized(ctx, originalResp)
 	}
+	resp, err = rt.RoundTrip(req)
+	if err != nil {
+		return retryFailure(ctx, originalResp, err)
+	}
 	if resp.StatusCode != http.StatusUnauthorized {
-		// We are expecting a 401 with challenge, but the server responded differently,
-		// maybe it even accepted our negotiate message without further challenge, which is
-		// valid per the spec (RFC 4559 Section 5).
-		// Return the response as is, negotiation is over.
-		drainResponse(originalResp)
+		// The server may accept the negotiate message directly (RFC 4559, section 5).
 		return resp, nil
 	}
 	resauth = newAuthHeader(resp.Header)
-	drainResponse(resp)
-
-	// Second step: process challenge and resend the original body with the authenticate message
-	resp = completeHandshake(rt, resauth, req, id, negotiate, l.WorkstationName)
-	if resp == nil {
+	req = req.Clone(ctx)
+	if !resauth.isNTLM() || !prepareAuthenticate(resauth, req, id, negotiate, l.WorkstationName) {
+		closeResponse(resp)
 		return unauthorized(ctx, originalResp)
 	}
-	// We could return the original response in case of 401 again, but at this point
-	// it's better to return the latest response from the server, as it might be the case
-	// that we are really not authorized.
-	drainResponse(originalResp) // Done with the original response
+
+	// Only the original 401 can be returned on failure. Drain the intermediate
+	// challenge without retaining it before sending the authenticate message.
+	if err := drainChallenge(ctx, resp.Body); err != nil {
+		return nil, err
+	}
+	if rewindBody(req) != nil {
+		return unauthorized(ctx, originalResp)
+	}
+	resp, err = rt.RoundTrip(req)
+	if err != nil {
+		return retryFailure(ctx, originalResp, err)
+	}
 	return resp, nil
 }
 
@@ -273,23 +280,28 @@ type identity struct {
 	password string
 }
 
-func drainResponse(res *http.Response) {
-	if res.Body == nil {
-		return
+func closeResponse(resp *http.Response) {
+	if resp.Body != nil {
+		_ = resp.Body.Close()
 	}
-	// Drain body and close it to allow reusing the connection
-	_, _ = io.Copy(io.Discard, res.Body)
-	_ = res.Body.Close()
 }
 
 func unauthorized(ctx context.Context, resp *http.Response) (*http.Response, error) {
 	if err := context.Cause(ctx); err != nil {
-		if resp.Body != nil {
-			_ = resp.Body.Close()
-		}
+		closeResponse(resp)
 		return nil, err
 	}
 	return resp, nil
+}
+
+// Preserve the triggering 401 on ordinary authentication retry failures.
+func retryFailure(ctx context.Context, resp *http.Response, err error) (*http.Response, error) {
+	var netErr net.Error
+	if ctx.Err() == nil && errors.As(err, &netErr) && netErr.Timeout() {
+		closeResponse(resp)
+		return nil, err
+	}
+	return unauthorized(ctx, resp)
 }
 
 func rewindBody(req *http.Request) error {
@@ -310,53 +322,86 @@ func rewindBody(req *http.Request) error {
 	}
 }
 
-// clientHandshake sends the NEGOTIATE message and returns the server's response
-// along with the NEGOTIATE message that was sent, which the MIC covers.
-func clientHandshake(rt http.RoundTripper, req *http.Request, schema string, domain, workstation string) (*http.Response, []byte) {
-	if rewindBody(req) != nil {
-		return nil, nil
+const maxReplayBody = 1 << 20
+
+// saveChallenge releases the connection before retrying, keeping the 401
+// readable if negotiation fails. On overflow the caller owns the unread tail.
+func saveChallenge(ctx context.Context, resp *http.Response) (bool, error) {
+	body := resp.Body
+	if err := context.Cause(ctx); err != nil {
+		closeResponse(resp)
+		return false, err
 	}
+	if body == nil || body == http.NoBody {
+		return true, nil
+	}
+	if resp.ContentLength > maxReplayBody {
+		return false, nil
+	}
+	stop := context.AfterFunc(ctx, func() { _ = body.Close() })
+	data, err := io.ReadAll(io.LimitReader(contextReader{ctx, body}, maxReplayBody+1))
+	if !stop() {
+		return false, context.Cause(ctx)
+	}
+	if cause := context.Cause(ctx); cause != nil {
+		err = cause
+	}
+	if err != nil {
+		_ = body.Close()
+		return false, err
+	}
+	if len(data) > maxReplayBody {
+		resp.Body = struct {
+			io.Reader
+			io.Closer
+		}{io.MultiReader(bytes.NewReader(data), body), body}
+		return false, nil
+	}
+	_ = body.Close()
+	resp.Body = io.NopCloser(bytes.NewReader(data))
+	return true, nil
+}
+
+func drainChallenge(ctx context.Context, body io.ReadCloser) error {
+	if body == nil {
+		return context.Cause(ctx)
+	}
+	stop := context.AfterFunc(ctx, func() { _ = body.Close() })
+	_, err := io.Copy(io.Discard, contextReader{ctx, body})
+	if stop() {
+		_ = body.Close()
+	}
+	if cause := context.Cause(ctx); cause != nil {
+		return cause
+	}
+	return err
+}
+
+// prepareNegotiate returns the exact NEGOTIATE message covered by the MIC.
+func prepareNegotiate(req *http.Request, schema string, domain, workstation string) ([]byte, error) {
 	auth, err := NewNegotiateMessageWithOptions(NegotiateMessageOptions{
 		Domain:      domain,
 		Workstation: workstation,
 	})
 	if err != nil {
-		return nil, nil
+		return nil, err
 	}
-	req = req.Clone(req.Context())
 	req.Header.Set("Authorization", schema+" "+base64.StdEncoding.EncodeToString(auth))
-	res, err := rt.RoundTrip(req)
-	if err != nil {
-		return nil, nil
-	}
-	return res, auth
+	return auth, nil
 }
 
-func completeHandshake(rt http.RoundTripper, resauth authheader, req *http.Request, id identity, negotiate []byte, workstation string) *http.Response {
-	if rewindBody(req) != nil {
-		return nil
-	}
+func prepareAuthenticate(resauth authheader, req *http.Request, id identity, negotiate []byte, workstation string) bool {
 	challenge, err := resauth.token()
-	if err != nil {
-		return nil
-	}
-	if !resauth.isNTLM() || len(challenge) == 0 {
-		// The only expected schema here is NTLM/Negotiate with a challenge token,
-		// otherwise the negotiation is over.
-		return nil
+	if err != nil || len(challenge) == 0 {
+		return false
 	}
 	auth, err := NewAuthenticateMessage(challenge, id.username, id.password, &AuthenticateMessageOptions{
 		WorkstationName:  workstation,
 		NegotiateMessage: negotiate,
 	})
 	if err != nil {
-		return nil
+		return false
 	}
-	req = req.Clone(req.Context())
 	req.Header.Set("Authorization", resauth.schema+" "+base64.StdEncoding.EncodeToString(auth))
-	resp, err := rt.RoundTrip(req)
-	if err != nil {
-		return nil
-	}
-	return resp
+	return true
 }
